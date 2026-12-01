@@ -8,10 +8,16 @@ public class Viewport2DZoom : ModuleRules
 
         PrivateDependencyModuleNames.AddRange(new[]
         {
+            "AssetRegistry",
+            "CommonMenuExtensions",
+            "DesktopPlatform",
+            "EditorInteractiveToolsFramework",
             "Core",
             "CoreUObject",
             "Engine",
+            "ImageCore",
             "InputCore",
+            "InteractiveToolsFramework",
             "LevelEditor",
             "RenderCore",
             "Slate",

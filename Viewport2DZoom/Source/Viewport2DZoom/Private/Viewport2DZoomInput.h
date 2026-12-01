@@ -6,6 +6,7 @@
 #include "Misc/EngineVersionComparison.h"
 #include "Rendering/RenderingCommon.h"
 
+class SLevelViewport;
 class SViewport;
 class SViewport2DZoom;
 
@@ -14,7 +15,8 @@ class SViewport2DZoom;
 class FViewport2DZoomInput final : public ISlateViewport
 {
 public:
-    FViewport2DZoomInput(const TSharedRef<SViewport>& InWidget, const TSharedRef<ISlateViewport>& InNative,
+    FViewport2DZoomInput(const TSharedRef<SLevelViewport>& InLevelViewport,
+        const TSharedRef<SViewport>& InWidget, const TSharedRef<ISlateViewport>& InNative,
         const TSharedRef<SViewport2DZoom>& InOverlay);
 
     void Restore();
@@ -234,15 +236,18 @@ public:
 
 private:
     FGeometry InputGeometry(const FGeometry& Geometry) const;
+    bool HitsTransformHandle(const FGeometry& Geometry, const FPointerEvent& Event) const;
     bool ShouldBlockSelection(const FGeometry& Geometry, const FPointerEvent& Event);
     FReply BeginDrag(const FGeometry& Geometry, const FPointerEvent& Event);
 
+    TWeakPtr<SLevelViewport> LevelViewport;
     TWeakPtr<SViewport> Widget;
     // SEditorViewport requires sole ownership of its scene viewport at destruction.
     TWeakPtr<ISlateViewport> Native;
     TSharedRef<SViewport2DZoom> Overlay;
     FKey DragButton;
     FVector2D DragAnchor = FVector2D::ZeroVector;
+    TSet<FKey> ViewShortcutKeys;
     bool bResetKeyDown = false;
     bool bFreezeWhileDragging = false;
     bool bLockPanAtOriginalFraming = true;

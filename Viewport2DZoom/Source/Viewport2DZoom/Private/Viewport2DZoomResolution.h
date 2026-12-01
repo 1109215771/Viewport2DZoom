@@ -20,6 +20,8 @@ public:
 
     void SetMaximumPercentage(int32 Value) { Maximum = Value; }
     void SetAdjustmentEnabled(bool bAdjust);
+    void SetSelectionHighlightEnabled(bool bShow) { bSelectionHighlightEnabled = bShow; }
+    bool IsSelectionHighlightEnabled() const { return bSelectionHighlightEnabled; }
     void Disable() { bEnabled = false; }
     TOptional<double> GetLastRenderPercentage() const;
     static int32 GetNativePercentage(const SLevelViewport& Viewport);
@@ -36,6 +38,7 @@ private:
     TWeakPtr<SViewport2DZoom> Overlay;
     int32 Maximum;
     TAtomic<int32> LastRenderedPercentageTenths{-1};
-    bool bAdjustmentEnabled = false;
+    TAtomic<bool> bAdjustmentEnabled{false};
+    bool bSelectionHighlightEnabled = true;
     bool bEnabled = true;
 };

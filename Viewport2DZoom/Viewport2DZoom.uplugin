@@ -1,11 +1,18 @@
 {
   "FileVersion": 3,
-  "Version": 16,
-  "VersionName": "2.0.8",
+  "Version": 21,
+  "VersionName": "2.0.13",
   "FriendlyName": "Viewport 2D Zoom",
   "Description": "Inspect the rendered Level Editor viewport with cursor-centered image zoom and pan.",
   "Category": "Editor",
+  "CreatedBy": "",
+  "CreatedByURL": "",
+  "DocsURL": "",
+  "MarketplaceURL": "",
+  "SupportURL": "",
+  "EngineVersion": "5.8.0",
   "CanContainContent": false,
+  "Installed": true,
   "Modules": [
     {
       "Name": "Viewport2DZoom",

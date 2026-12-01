@@ -1,10 +1,21 @@
 #include "SViewport2DZoom.h"
 
 #include "Brushes/SlateColorBrush.h"
+#include "DesktopPlatformModule.h"
+#include "DragAndDrop/AssetDragDropOp.h"
+#include "Engine/Texture2D.h"
+#include "Fonts/FontMeasure.h"
+#include "Framework/Application/SlateApplication.h"
 #include "HAL/PlatformTime.h"
+#include "IDesktopPlatform.h"
+#include "ImageCore.h"
+#include "ImageUtils.h"
+#include "Misc/MessageDialog.h"
+#include "Misc/Paths.h"
 #include "Layout/Clipping.h"
 #include "Rendering/DrawElements.h"
 #include "Rendering/RenderingCommon.h"
+#include "Rendering/SlateRenderer.h"
 #include "Styling/CoreStyle.h"
 #include "Textures/SlateShaderResource.h"
 #include "Widgets/SViewport.h"
@@ -15,6 +26,22 @@ namespace
 {
     constexpr double StatusHoldSeconds = 2.5;
     constexpr double StatusFadeSeconds = 1.0;
+
+    UTexture2D* MakeGrayscaleTexture(const FImage& Image)
+    {
+        FImage LinearImage;
+        Image.CopyTo(LinearImage, ERawImageFormat::RGBA32F, EGammaSpace::Linear);
+        for (FLinearColor& Pixel : LinearImage.AsRGBA32F())
+        {
+            const float Luminance = Pixel.GetLuminance();
+            Pixel.R = Luminance;
+            Pixel.G = Luminance;
+            Pixel.B = Luminance;
+        }
+        FImage DisplayImage;
+        LinearImage.CopyTo(DisplayImage, ERawImageFormat::BGRA8, EGammaSpace::sRGB);
+        return FImageUtils::CreateTexture2DFromImage(DisplayImage);
+    }
 }
 
 void SViewport2DZoom::Construct(const FArguments& InArgs, const TSharedRef<SViewport>& InSourceViewport)
@@ -22,7 +49,8 @@ void SViewport2DZoom::Construct(const FArguments& InArgs, const TSharedRef<SView
     SourceViewport = InSourceViewport;
     OnZoomChanged = InArgs._OnZoomChanged;
     RenderPercentage = InArgs._RenderPercentage;
-    SetVisibility(EVisibility::HitTestInvisible);
+    SetVisibility(TAttribute<EVisibility>::CreateSP(this, &SViewport2DZoom::GetDropVisibility));
+    ReferenceBrush.DrawAs = ESlateBrushDrawType::Image;
 
     CinematicCanvas = InArgs._CinematicCanvas;
     SetClipping(CinematicCanvas.IsValid() ? EWidgetClipping::Inherit : EWidgetClipping::ClipToBoundsAlways);
@@ -64,12 +92,28 @@ int32 SViewport2DZoom::OnPaint(const FPaintArgs& Args, const FGeometry& Allotted
         {
             const FVector2D Size = FrameGeometry.GetLocalSize();
             const FPaintGeometry ImageGeometry = FrameGeometry.ToPaintGeometry(
-                FVector2f(Size), FSlateLayoutTransform(), FSlateRenderTransform(Zoom, FVector2f(GetImageOffset(FrameGeometry))),
+                FVector2f(Size), FSlateLayoutTransform(), GetImageTransform(FrameGeometry),
                 FVector2f::ZeroVector);
 
             // Reuse the scene texture and the Level Editor viewport's Slate draw effects.
             FSlateDrawElement::MakeViewport(OutDrawElements, LayerId + 1, ImageGeometry, Viewport,
                 ESlateDrawEffect::IgnoreTextureAlpha | ESlateDrawEffect::NoGamma | ESlateDrawEffect::NoBlending);
+        }
+    }
+
+    if (bReferenceEnabled && ReferenceTexture.IsValid() && ReferenceOpacity > 0.0f)
+    {
+        const FVector2f TextureSize(ReferenceTexture->GetSizeX(), ReferenceTexture->GetSizeY());
+        const FVector2f FrameSize(FrameGeometry.GetLocalSize());
+        if (TextureSize.X > 0.0f && TextureSize.Y > 0.0f && FrameSize.X > 0.0f && FrameSize.Y > 0.0f)
+        {
+            const float Fit = FMath::Min(FrameSize.X / TextureSize.X, FrameSize.Y / TextureSize.Y);
+            const FVector2f ReferenceSize = TextureSize * Fit;
+            const FGeometry ImageGeometry = FrameGeometry.MakeChild(
+                FrameSize, FSlateLayoutTransform(), GetImageTransform(FrameGeometry), FVector2f::ZeroVector);
+            FSlateDrawElement::MakeBox(OutDrawElements, LayerId + 2,
+                ImageGeometry.ToPaintGeometry(ReferenceSize, FSlateLayoutTransform((FrameSize - ReferenceSize) * 0.5f)),
+                &ReferenceBrush, ESlateDrawEffect::None, FLinearColor(1.0f, 1.0f, 1.0f, ReferenceOpacity));
         }
     }
 
@@ -80,21 +124,31 @@ int32 SViewport2DZoom::OnPaint(const FPaintArgs& Args, const FGeometry& Allotted
         const FText ZoomStatus = FText::Format(LOCTEXT("Status", "{0}%"),
             FText::AsNumber(FMath::RoundToInt(Zoom * 100.0f)));
         const FText RenderValue = RenderPercentage.Get(FText::GetEmpty());
-        const bool bShowRenderStatus = !RenderValue.IsEmpty();
+        const FText RenderStatus = RenderValue.IsEmpty() ? FText::GetEmpty()
+            : FText::Format(LOCTEXT("RenderStatus", "渲染百分比 {0}"), RenderValue);
         const FSlateFontInfo Font = FCoreStyle::GetDefaultFontStyle(TEXT("Regular"), 9);
+        const auto FontMeasure = FSlateApplication::Get().GetRenderer()->GetFontMeasureService();
+        const FVector2f ZoomSize(FontMeasure->Measure(ZoomStatus, Font));
+        const FVector2f RenderSize = RenderStatus.IsEmpty() ? FVector2f::ZeroVector
+            : FVector2f(FontMeasure->Measure(RenderStatus, Font));
+        const FVector2f BoxOffset(8.0f, 8.0f);
+        const FVector2f Padding(4.0f, 2.0f);
+        const float LineGap = RenderStatus.IsEmpty() ? 0.0f : 2.0f;
+        const FVector2f BoxSize = FVector2f(FMath::Max(ZoomSize.X, RenderSize.X),
+            ZoomSize.Y + LineGap + RenderSize.Y) + 2.0f * Padding;
+        const FVector2f TextOffset = BoxOffset + Padding;
         const FLinearColor TextColor(1.0f, 1.0f, 1.0f, Opacity);
-        FSlateDrawElement::MakeBox(OutDrawElements, LayerId + 2,
-            ViewportGeometry.ToPaintGeometry(bShowRenderStatus ? FVector2f(144.0f, 40.0f) : FVector2f(59.0f, 24.0f),
-                FSlateLayoutTransform(FVector2f(8.0f, 8.0f))),
-            &BlackBrush, ESlateDrawEffect::None, FLinearColor(0.0f, 0.0f, 0.0f, 0.8f * Opacity));
-        FSlateDrawElement::MakeText(OutDrawElements, LayerId + 3,
-            ViewportGeometry.ToOffsetPaintGeometry(FVector2f(15.0f, 12.0f)),
+        FSlateDrawElement::MakeBox(OutDrawElements, LayerId + 3,
+            ViewportGeometry.ToPaintGeometry(BoxSize, FSlateLayoutTransform(BoxOffset)),
+            &BlackBrush, ESlateDrawEffect::None, FLinearColor(0.0f, 0.0f, 0.0f, 0.4f * Opacity));
+        FSlateDrawElement::MakeText(OutDrawElements, LayerId + 4,
+            ViewportGeometry.ToOffsetPaintGeometry(TextOffset),
             ZoomStatus, Font, ESlateDrawEffect::None, TextColor);
-        if (bShowRenderStatus)
+        if (!RenderStatus.IsEmpty())
         {
-            FSlateDrawElement::MakeText(OutDrawElements, LayerId + 3,
-                ViewportGeometry.ToOffsetPaintGeometry(FVector2f(15.0f, 28.0f)),
-                FText::Format(LOCTEXT("RenderStatus", "渲染百分比 {0}"), RenderValue),
+            FSlateDrawElement::MakeText(OutDrawElements, LayerId + 4,
+                ViewportGeometry.ToOffsetPaintGeometry(TextOffset + FVector2f(0.0f, ZoomSize.Y + LineGap)),
+                RenderStatus,
                 Font, ESlateDrawEffect::None, TextColor);
         }
     }
@@ -102,7 +156,161 @@ int32 SViewport2DZoom::OnPaint(const FPaintArgs& Args, const FGeometry& Allotted
     {
         OutDrawElements.PopClip();
     }
-    return LayerId + 3;
+    return LayerId + 4;
+}
+
+void SViewport2DZoom::SetGrayscale(bool bEnabled)
+{
+    bGrayscale = bEnabled;
+    UpdateReferenceBrush();
+    OnZoomChanged.ExecuteIfBound();
+}
+
+FSlateRenderTransform SViewport2DZoom::GetImageTransform(const FGeometry& Geometry) const
+{
+    FVector2f Offset(GetImageOffset(Geometry));
+    if (bMirrored)
+    {
+        Offset.X += Geometry.GetLocalSize().X * Zoom;
+        return FSlateRenderTransform(FScale2D(FVector2f(-Zoom, Zoom)), Offset);
+    }
+    return FSlateRenderTransform(Zoom, Offset);
+}
+
+namespace
+{
+    bool IsReferenceImagePath(const FString& Path)
+    {
+        const FString Extension = FPaths::GetExtension(Path).ToLower();
+        return Extension == TEXT("png") || Extension == TEXT("jpg") || Extension == TEXT("jpeg")
+            || Extension == TEXT("bmp") || Extension == TEXT("tga");
+    }
+
+    bool IsTextureAsset(const FAssetData& Asset)
+    {
+        return Asset.AssetClassPath == UTexture2D::StaticClass()->GetClassPathName();
+    }
+}
+
+bool SViewport2DZoom::CanDropReference(const TSharedPtr<FDragDropOperation>& Operation) const
+{
+    if (!Operation)
+    {
+        return false;
+    }
+    if (Operation->IsOfType<FExternalDragOperation>())
+    {
+        const auto Files = StaticCastSharedPtr<FExternalDragOperation>(Operation);
+        return Files->HasFiles() && Files->GetFiles().ContainsByPredicate(IsReferenceImagePath);
+    }
+    if (Operation->IsOfType<FAssetDragDropOp>())
+    {
+        return StaticCastSharedPtr<FAssetDragDropOp>(Operation)->GetAssets().ContainsByPredicate(IsTextureAsset);
+    }
+    return false;
+}
+
+EVisibility SViewport2DZoom::GetDropVisibility() const
+{
+    return FSlateApplication::IsInitialized()
+        && CanDropReference(FSlateApplication::Get().GetDragDroppingContent())
+        ? EVisibility::Visible : EVisibility::HitTestInvisible;
+}
+
+FReply SViewport2DZoom::OnDragOver(const FGeometry&, const FDragDropEvent& Event)
+{
+    return CanDropReference(Event.GetOperation()) ? FReply::Handled() : FReply::Unhandled();
+}
+
+FReply SViewport2DZoom::OnDrop(const FGeometry&, const FDragDropEvent& Event)
+{
+    const auto Operation = Event.GetOperation();
+    if (!CanDropReference(Operation))
+    {
+        return FReply::Unhandled();
+    }
+    if (Operation->IsOfType<FExternalDragOperation>())
+    {
+        const auto Files = StaticCastSharedPtr<FExternalDragOperation>(Operation);
+        LoadReferenceFile(*Files->GetFiles().FindByPredicate(IsReferenceImagePath));
+    }
+    else
+    {
+        const auto Assets = StaticCastSharedPtr<FAssetDragDropOp>(Operation);
+        const FAssetData* Asset = Assets->GetAssets().FindByPredicate(IsTextureAsset);
+        if (UTexture2D* Texture = Cast<UTexture2D>(Asset->GetAsset()))
+        {
+            SetReference(Texture);
+            SetReferenceEnabled(true);
+        }
+        else
+        {
+            FMessageDialog::Open(EAppMsgType::Ok, LOCTEXT("ReferenceAssetFailed", "无法加载参考纹理。"));
+        }
+    }
+    return FReply::Handled();
+}
+
+void SViewport2DZoom::BrowseReference()
+{
+    IDesktopPlatform* Desktop = FDesktopPlatformModule::Get();
+    TArray<FString> Files;
+    if (Desktop && Desktop->OpenFileDialog(FSlateApplication::Get().FindBestParentWindowHandleForDialogs(AsShared()),
+        LOCTEXT("OpenReference", "打开参考图").ToString(), FString(), FString(),
+        TEXT("Image files (*.png;*.jpg;*.jpeg;*.bmp;*.tga)|*.png;*.jpg;*.jpeg;*.bmp;*.tga"),
+        EFileDialogFlags::None, Files) && !Files.IsEmpty())
+    {
+        LoadReferenceFile(Files[0]);
+    }
+}
+
+void SViewport2DZoom::LoadReferenceFile(const FString& Path)
+{
+    FImage Image;
+    if (FImageUtils::LoadImage(*Path, Image))
+    {
+        if (UTexture2D* Texture = FImageUtils::CreateTexture2DFromImage(Image))
+        {
+            ReferenceTexture.Reset(Texture);
+            GrayscaleReferenceTexture.Reset(MakeGrayscaleTexture(Image));
+            UpdateReferenceBrush();
+            SetReferenceEnabled(true);
+            return;
+        }
+    }
+    FMessageDialog::Open(EAppMsgType::Ok, FText::Format(
+        LOCTEXT("ReferenceFileFailed", "无法打开参考图 {0}。"), FText::FromString(FPaths::GetCleanFilename(Path))));
+}
+
+void SViewport2DZoom::SetReference(UTexture2D* Texture)
+{
+    ReferenceTexture.Reset(Texture);
+    GrayscaleReferenceTexture.Reset();
+    UpdateReferenceBrush();
+}
+
+void SViewport2DZoom::UpdateReferenceBrush()
+{
+    if (bGrayscale && ReferenceTexture.IsValid() && !GrayscaleReferenceTexture.IsValid())
+    {
+        FImage Image;
+        if (FImageUtils::GetTexture2DSourceImage(ReferenceTexture.Get(), Image))
+        {
+            GrayscaleReferenceTexture.Reset(MakeGrayscaleTexture(Image));
+        }
+    }
+    ReferenceBrush.SetResourceObject(bGrayscale && GrayscaleReferenceTexture.IsValid()
+        ? GrayscaleReferenceTexture.Get() : ReferenceTexture.Get());
+}
+
+bool SViewport2DZoom::AdjustReferenceOpacity(float WheelDelta)
+{
+    if (!bReferenceEnabled || !HasReference())
+    {
+        return false;
+    }
+    ReferenceOpacity = FMath::Clamp(ReferenceOpacity + WheelDelta * 0.05f, 0.0f, 1.0f);
+    return true;
 }
 
 FVector2D SViewport2DZoom::GetImageOffset(const FGeometry& Geometry) const

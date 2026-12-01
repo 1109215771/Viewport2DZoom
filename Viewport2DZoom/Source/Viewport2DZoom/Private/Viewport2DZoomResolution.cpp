@@ -34,13 +34,16 @@ int32 FViewport2DZoomResolution::GetNativePercentage(const SLevelViewport& Viewp
 bool FViewport2DZoomResolution::IsActiveThisFrame_Internal(const FSceneViewExtensionContext& Context) const
 {
     const TSharedPtr<SLevelViewport> LevelViewport = Viewport.Pin();
-    return bEnabled && bAdjustmentEnabled && Context.Viewport && LevelViewport && Overlay.IsValid()
+    const TSharedPtr<SViewport2DZoom> ZoomOverlay = Overlay.Pin();
+    return bEnabled && ZoomOverlay && (bAdjustmentEnabled.Load() || ZoomOverlay->IsGrayscale()
+        || !bSelectionHighlightEnabled || !ZoomOverlay->AreModeWidgetsVisible())
+        && Context.Viewport && LevelViewport
         && Context.Viewport == LevelViewport->GetActiveViewport();
 }
 
 void FViewport2DZoomResolution::SetAdjustmentEnabled(bool bAdjust)
 {
-    bAdjustmentEnabled = bAdjust;
+    bAdjustmentEnabled.Store(bAdjust);
     LastRenderedPercentageTenths.Store(-1);
 }
 
@@ -52,7 +55,7 @@ TOptional<double> FViewport2DZoomResolution::GetLastRenderPercentage() const
 
 void FViewport2DZoomResolution::PreRenderViewFamily_RenderThread(FRDGBuilder& GraphBuilder, FSceneViewFamily& ViewFamily)
 {
-    if (ViewFamily.EngineShowFlags.HitProxies || ViewFamily.Views.IsEmpty())
+    if (!bAdjustmentEnabled.Load() || ViewFamily.EngineShowFlags.HitProxies || ViewFamily.Views.IsEmpty())
     {
         return;
     }
@@ -88,9 +91,15 @@ void FViewport2DZoomResolution::SetupView(FSceneViewFamily& ViewFamily, FSceneVi
 {
     const TSharedPtr<SLevelViewport> LevelViewport = Viewport.Pin();
     const TSharedPtr<SViewport2DZoom> ZoomOverlay = Overlay.Pin();
-    if (!bEnabled || !bAdjustmentEnabled || !LevelViewport || !ZoomOverlay || ViewFamily.RenderTarget != LevelViewport->GetActiveViewport())
+    if (!bEnabled || !LevelViewport || !ZoomOverlay || ViewFamily.RenderTarget != LevelViewport->GetActiveViewport())
     {
         return;
+    }
+
+    // Keep the client's flag intact: UE also reads the focused client's flag when drawing other viewports.
+    if (!ZoomOverlay->AreModeWidgetsVisible())
+    {
+        ViewFamily.EngineShowFlags.SetModeWidgets(false);
     }
 
     // The editor verifies its driver has not been set before constructing a view.
@@ -100,7 +109,18 @@ void FViewport2DZoomResolution::SetupView(FSceneViewFamily& ViewFamily, FSceneVi
         return;
     }
 
-    if (ViewFamily.GetScreenPercentageInterface())
+    // Apply the user's preference after UE updates the flags for this render.
+    if (!bSelectionHighlightEnabled)
+    {
+        ViewFamily.EngineShowFlags.SetSelectionOutline(false);
+    }
+
+    if (ZoomOverlay->IsGrayscale())
+    {
+        View.FinalPostProcessSettings.ColorSaturation = FVector4(0.0, 0.0, 0.0, 0.0);
+    }
+
+    if (!bAdjustmentEnabled.Load() || ViewFamily.GetScreenPercentageInterface())
     {
         return;
     }

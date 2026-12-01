@@ -1,11 +1,25 @@
 #include "Viewport2DZoomInput.h"
 
+#include "EditorGizmos/EditorTransformGizmoUtil.h"
+#include "EditorGizmos/TransformGizmo.h"
+#include "EditorModeManager.h"
+#include "LevelEditorViewport.h"
 #include "SViewport2DZoom.h"
+#include "SceneView.h"
+#include "SLevelViewport.h"
+#include "Tools/EdModeInteractiveToolsContext.h"
+#include "UnrealWidget.h"
 #include "Widgets/SViewport.h"
 
-FViewport2DZoomInput::FViewport2DZoomInput(const TSharedRef<SViewport>& InWidget, const TSharedRef<ISlateViewport>& InNative,
+#if !UE_VERSION_OLDER_THAN(5, 8, 0)
+#include "EditorGizmos/EditorTRSGizmo.h"
+#endif
+
+FViewport2DZoomInput::FViewport2DZoomInput(const TSharedRef<SLevelViewport>& InLevelViewport,
+    const TSharedRef<SViewport>& InWidget, const TSharedRef<ISlateViewport>& InNative,
     const TSharedRef<SViewport2DZoom>& InOverlay)
-    : Widget(InWidget)
+    : LevelViewport(InLevelViewport)
+    , Widget(InWidget)
     , Native(InNative)
     , Overlay(InOverlay)
 {
@@ -31,15 +45,17 @@ bool FViewport2DZoomInput::IsAttached() const
 FGeometry FViewport2DZoomInput::InputGeometry(const FGeometry& Geometry) const
 {
     const FVector2f Size(Geometry.GetLocalSize());
-    const FVector2f Offset(Overlay->GetImageOffset(Geometry));
 #if UE_VERSION_OLDER_THAN(5, 8, 0)
     // Older scene viewports convert local units to pixels with the layout scale.
     return Geometry.MakeChild(Size, FSlateLayoutTransform(),
-        FSlateRenderTransform(Overlay->GetZoom(), Offset), FVector2f::ZeroVector);
+        Overlay->GetImageTransform(Geometry), FVector2f::ZeroVector);
 #else
     // 5.8 normalizes pixels by the absolute draw size. Match the virtual layout
     // scale to the image scale so the screen position is inverted only once.
-    return Geometry.MakeChild(Size, FSlateLayoutTransform(Overlay->GetZoom(), Offset));
+    const FVector2f Offset(Overlay->GetImageOffset(Geometry));
+    return Geometry.MakeChild(Size, FSlateLayoutTransform(Overlay->GetZoom(), Offset),
+        FSlateRenderTransform(FScale2D(FVector2f(Overlay->IsMirrored() ? -1.0f : 1.0f, 1.0f))),
+        FVector2f(0.5f, 0.5f));
 #endif
 }
 
@@ -86,7 +102,84 @@ FVector2D FViewport2DZoomInput::GetSoftwareCursorPosition() const
 #else
     const FVector2D PixelsPerUnit = UE::Slate::Viewport::GetViewportLocalToPixelScale(Geometry, FVector2D(Pinned->GetSize()));
 #endif
-    return Position * Overlay->GetZoom() + Overlay->GetImageOffset(Geometry) * PixelsPerUnit;
+    FVector2D ImagePosition = Position;
+    if (Overlay->IsMirrored())
+    {
+        ImagePosition.X = Geometry.GetLocalSize().X * PixelsPerUnit.X - Position.X;
+    }
+    return ImagePosition * Overlay->GetZoom() + Overlay->GetImageOffset(Geometry) * PixelsPerUnit;
+}
+
+bool FViewport2DZoomInput::HitsTransformHandle(const FGeometry& Geometry, const FPointerEvent& Event) const
+{
+    const TSharedPtr<SLevelViewport> Level = LevelViewport.Pin();
+    FViewport* const Viewport = Level ? Level->GetActiveViewport() : nullptr;
+    if (!Viewport || !Overlay->AreModeWidgetsVisible())
+    {
+        return false;
+    }
+
+    FLevelEditorViewportClient& Client = Level->GetLevelViewportClient();
+    if (Client.Viewport != Viewport || !Client.EngineShowFlags.ModeWidgets
+        || Client.GetWidgetMode() == UE::Widget::WM_None)
+    {
+        return false;
+    }
+
+    const FGeometry NativeGeometry = InputGeometry(Geometry);
+    const FIntPoint Size = Viewport->GetSizeXY();
+    // Match FSceneViewport's mouse coordinates after pan, zoom and mirroring.
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+    const FVector2D PixelScale(Geometry.Scale, Geometry.Scale);
+#else
+    const FVector2D PixelScale = UE::Slate::Viewport::GetViewportLocalToPixelScale(NativeGeometry, FVector2D(Size));
+#endif
+    const FVector2D Pixel = NativeGeometry.AbsoluteToLocal(Event.GetScreenSpacePosition()) * PixelScale;
+    if (Pixel.X < 0.0 || Pixel.Y < 0.0 || Pixel.X >= Size.X || Pixel.Y >= Size.Y)
+    {
+        return false;
+    }
+    const FIntPoint Position = Pixel.IntPoint();
+
+    const FEditorModeTools* ModeTools = Client.GetModeTools();
+#if UE_VERSION_OLDER_THAN(5, 8, 0)
+    const bool bUsesToolsGizmo = ModeTools != nullptr;
+#else
+    const bool bUsesToolsGizmo = ModeTools && ModeTools->UsesViewportITF();
+#endif
+    const UModeManagerInteractiveToolsContext* ToolsContext =
+        bUsesToolsGizmo ? ModeTools->GetInteractiveToolsContext() : nullptr;
+    UTransformGizmo* Gizmo = ToolsContext
+        ? UE::EditorTransformGizmoUtil::FindDefaultTransformGizmo(ToolsContext->ToolManager)
+        : nullptr;
+    if (Gizmo)
+    {
+        FSceneViewFamilyContext ViewFamily(FSceneViewFamily::ConstructionValues(
+            Viewport, Client.GetScene(), Client.EngineShowFlags).SetRealtimeUpdate(Client.IsRealtime()));
+        const FSceneView* View = Client.CalcSceneView(&ViewFamily);
+        if (!View)
+        {
+            return false;
+        }
+
+        const FViewportCursorLocation Cursor(View, &Client, Position.X, Position.Y);
+        const FVector Direction = Cursor.GetDirection();
+        const FVector Origin = Client.IsOrtho() ? Cursor.GetOrigin() - UE_FLOAT_HUGE_DISTANCE * Direction : Cursor.GetOrigin();
+        const FInputDeviceRay Ray(FRay(Origin, Direction, true), FVector2D(Position));
+#if !UE_VERSION_OLDER_THAN(5, 8, 0)
+        if (UEditorTRSGizmo* TRSGizmo = Cast<UEditorTRSGizmo>(Gizmo))
+        {
+            return TRSGizmo->CanBeginSingleClickAndDragSequence(Ray).bHit;
+        }
+#endif
+        if (Gizmo->CanBeginClickDragSequence(Ray).bHit)
+        {
+            return true;
+        }
+    }
+
+    const HWidgetAxis* Axis = HitProxyCast<HWidgetAxis>(Viewport->GetHitProxy(Position.X, Position.Y));
+    return Axis && !Axis->bDisabled && Axis->Axis != EAxisList::None;
 }
 
 FReply FViewport2DZoomInput::BeginDrag(const FGeometry& Geometry, const FPointerEvent& Event)
@@ -114,6 +207,12 @@ FReply FViewport2DZoomInput::BeginDrag(const FGeometry& Geometry, const FPointer
     const bool bAltDrag = Event.IsAltDown()
         && (Button == EKeys::LeftMouseButton || Button == EKeys::RightMouseButton);
     if (Source->HasMouseCapture() || (Button != EKeys::MiddleMouseButton && !bAltDrag))
+    {
+        return FReply::Unhandled();
+    }
+
+    // Leave the whole gesture with UE when the Alt+left press starts on a handle.
+    if (bAltDrag && Button == EKeys::LeftMouseButton && HitsTransformHandle(Geometry, Event))
     {
         return FReply::Unhandled();
     }
@@ -248,6 +347,11 @@ FReply FViewport2DZoomInput::OnMouseWheel(const FGeometry& Geometry, const FPoin
         }
         return Pinned->OnMouseWheel(InputGeometry(Geometry), Event);
     }
+    if (Event.IsControlDown())
+    {
+        Overlay->AdjustReferenceOpacity(Event.GetWheelDelta());
+        return FReply::Handled();
+    }
     Overlay->ZoomAt(Geometry, Geometry.AbsoluteToLocal(Event.GetScreenSpacePosition()), Event.GetWheelDelta());
     return FReply::Handled();
 }
@@ -258,6 +362,31 @@ FReply FViewport2DZoomInput::OnKeyDown(const FGeometry& Geometry, const FKeyEven
     if (!Pinned)
     {
         return FReply::Unhandled();
+    }
+
+    const FKey Key = Event.GetKey();
+    if (ViewShortcutKeys.Contains(Key))
+    {
+        return FReply::Handled();
+    }
+
+    if (!Event.IsRepeat() && Event.IsShiftDown() && !Event.IsAltDown() && !Event.IsControlDown()
+        && !Event.IsCommandDown() && (Key == EKeys::H || Key == EKeys::G || (Key == EKeys::F && !bResetKeyDown)))
+    {
+        ViewShortcutKeys.Add(Key);
+        if (Key == EKeys::H)
+        {
+            Overlay->ToggleMirror();
+        }
+        else if (Key == EKeys::G)
+        {
+            Overlay->SetGrayscale(!Overlay->IsGrayscale());
+        }
+        else
+        {
+            Overlay->SetReferenceEnabled(!Overlay->IsReferenceEnabled());
+        }
+        return FReply::Handled();
     }
 
     if (Event.GetKey() == EKeys::F && (bResetKeyDown ||
@@ -278,6 +407,10 @@ FReply FViewport2DZoomInput::OnKeyUp(const FGeometry& Geometry, const FKeyEvent&
         return FReply::Unhandled();
     }
 
+    if (ViewShortcutKeys.Remove(Event.GetKey()) > 0)
+    {
+        return FReply::Handled();
+    }
     if (Event.GetKey() == EKeys::F && bResetKeyDown)
     {
         bResetKeyDown = false;
@@ -288,6 +421,7 @@ FReply FViewport2DZoomInput::OnKeyUp(const FGeometry& Geometry, const FKeyEvent&
 
 void FViewport2DZoomInput::OnFocusLost(const FFocusEvent& Event)
 {
+    ViewShortcutKeys.Reset();
     const TSharedPtr<ISlateViewport> Pinned = Native.Pin();
     if (!Pinned)
     {

@@ -1,6 +1,8 @@
 #include "Containers/Ticker.h"
 #include "Editor.h"
 #include "Framework/Application/SlateApplication.h"
+#include "Framework/Commands/UICommandList.h"
+#include "Framework/MultiBox/MultiBoxBuilder.h"
 #include "Internationalization/Culture.h"
 #include "Internationalization/Internationalization.h"
 #include "LevelEditorViewport.h"
@@ -9,7 +11,9 @@
 #include "RenderingThread.h"
 #include "SLevelViewport.h"
 #include "SViewport2DZoom.h"
+#include "ShowFlagMenuCommands.h"
 #include "Styling/AppStyle.h"
+#include "Styling/ToolBarStyle.h"
 #include "ToolMenus.h"
 #include "Viewport2DZoomInput.h"
 #include "Viewport2DZoomResolution.h"
@@ -17,11 +21,9 @@
 #include "Widgets/SViewport.h"
 #include "Widgets/SOverlay.h"
 #include "Widgets/Input/SSpinBox.h"
-#include "Widgets/Input/SCheckBox.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SBorder.h"
 #include "Widgets/Layout/SConstraintCanvas.h"
-#include "Widgets/Layout/SSeparator.h"
 #include "Widgets/SBoxPanel.h"
 #include "Widgets/Text/STextBlock.h"
 
@@ -68,6 +70,20 @@ namespace
         virtual FReply OnMouseWheel(const FGeometry&, const FPointerEvent& Event) override
         {
             return RoutePointer(Event, &FViewport2DZoomInput::OnMouseWheel);
+        }
+
+        virtual FReply OnDragOver(const FGeometry& Geometry, const FDragDropEvent& Event) override
+        {
+            const TSharedPtr<FViewport2DZoomInput> Handler = Input.Pin();
+            return Handler && Handler->IsAttached()
+                ? Handler->GetOverlay()->OnDragOver(Geometry, Event) : FReply::Unhandled();
+        }
+
+        virtual FReply OnDrop(const FGeometry& Geometry, const FDragDropEvent& Event) override
+        {
+            const TSharedPtr<FViewport2DZoomInput> Handler = Input.Pin();
+            return Handler && Handler->IsAttached()
+                ? Handler->GetOverlay()->OnDrop(Geometry, Event) : FReply::Unhandled();
         }
 
         virtual void OnMouseEnter(const FGeometry& Geometry, const FPointerEvent& Event) override
@@ -285,15 +301,29 @@ private:
         }
 
         const TWeakPtr<SLevelViewport> Target = StaticCastSharedPtr<SLevelViewport>(Context->Viewport.Pin());
+        const FText Label = LOCTEXT("ToolbarLabel", "2D View");
+        const TAttribute<FText> Tooltip = TAttribute<FText>::CreateLambda([] {
+            return MenuText(
+                FText::AsCultureInvariant(TEXT("Toggle 2D View for this viewport\nZoom: Wheel / Alt+right-drag\nPan: Middle-drag / Alt+left-drag\nReset: F")),
+                FText::AsCultureInvariant(TEXT("开关当前视口的 2D View\n缩放：滚轮 / Alt+右键拖拽\n平移：中键拖拽 / Alt+左键拖拽\n重置：F")));
+        });
         FToolMenuEntry Entry = FToolMenuEntry::InitToolBarButton("Viewport2DZoom",
             FUIAction(
                 FExecuteAction::CreateLambda([this, Target] { ToggleOverlay(Target); }),
                 FCanExecuteAction::CreateLambda([this, Target] { return HasOverlay(Target) || GetSource(Target).IsValid(); }),
                 FIsActionChecked::CreateLambda([this, Target] { return HasOverlay(Target); })),
-            LOCTEXT("ToolbarLabel", "2D View"),
-            LOCTEXT("ToolbarTooltip", "Toggle 2D View for this viewport. Wheel or Alt + right-drag to zoom, middle-drag or Alt + left-drag to pan, F to reset."),
+            Label, Tooltip,
             TAttribute<FSlateIcon>(),
             EUserInterfaceActionType::ToggleButton);
+        Entry.MakeCustomWidget = FNewToolMenuCustomWidget::CreateLambda(
+            [Label, Tooltip](const FToolMenuContext&, const FToolMenuCustomWidgetContext& WidgetContext) -> TSharedRef<SWidget> {
+                const ISlateStyle& Style = WidgetContext.StyleSet ? *WidgetContext.StyleSet : FAppStyle::Get();
+                const FToolBarStyle& ToolbarStyle = Style.GetWidgetStyle<FToolBarStyle>(WidgetContext.StyleName);
+                return SNew(SBox).Padding(ToolbarStyle.LabelPadding).ToolTipText(Tooltip)
+                [
+                    SNew(STextBlock).Text(Label).TextStyle(&ToolbarStyle.LabelStyle)
+                ];
+            });
         Entry.InsertPosition = FToolMenuInsert("Camera", EToolMenuInsertType::Before);
         Entry.ToolBarData.ResizeParams.ClippingPriority = 800;
         Entry.ToolBarData.OptionsDropdownData = MakeShared<FToolMenuEntryOptionsDropdownData>();
@@ -302,11 +332,62 @@ private:
         Entry.ToolBarData.OptionsDropdownData->MenuContentGenerator =
             FOnGetContent::CreateLambda([this, Target] { return MakeSettingsMenu(Target); });
         Section.AddEntry(Entry);
+
     }
 
     static FString GetSettingsKey(const SLevelViewport& Viewport)
     {
         return FString::Printf(TEXT("MaximumRenderPercentage.%s"), *Viewport.GetConfigKey().ToString());
+    }
+
+    static FString GetSelectionHighlightKey(const SLevelViewport& Viewport)
+    {
+        return FString::Printf(TEXT("SelectionHighlight.%s"), *Viewport.GetConfigKey().ToString());
+    }
+
+    static FString GetModeWidgetsKey(const SLevelViewport& Viewport)
+    {
+        return FString::Printf(TEXT("ModeWidgetsVisible.%s"), *Viewport.GetConfigKey().ToString());
+    }
+
+    bool LoadSelectionHighlight(const SLevelViewport& Viewport, const TWeakPtr<SLevelViewport>& Target) const
+    {
+        if (Viewport.GetConfigKey().IsNone() || !GConfig)
+        {
+            return !SessionHiddenSelectionHighlights.Contains(Target);
+        }
+
+        bool bShow = true;
+        GConfig->GetBool(SettingsSection, *GetSelectionHighlightKey(Viewport), bShow, GEditorPerProjectIni);
+        return bShow;
+    }
+
+    void ToggleSelectionHighlight(const TWeakPtr<SLevelViewport>& Target)
+    {
+        const TSharedPtr<SLevelViewport> Viewport = Target.Pin();
+        const FActiveViewport* Active = Overlays.Find(Target);
+        if (!Viewport || !Active || !Active->Input->IsAttached())
+        {
+            return;
+        }
+
+        const bool bShow = !Active->Resolution->IsSelectionHighlightEnabled();
+        if (GConfig && !Viewport->GetConfigKey().IsNone())
+        {
+            GConfig->SetBool(SettingsSection, *GetSelectionHighlightKey(*Viewport), bShow, GEditorPerProjectIni);
+            GConfig->Flush(false, GEditorPerProjectIni);
+        }
+        else if (bShow)
+        {
+            SessionHiddenSelectionHighlights.Remove(Target);
+        }
+        else
+        {
+            SessionHiddenSelectionHighlights.Add(Target);
+        }
+
+        Active->Resolution->SetSelectionHighlightEnabled(bShow);
+        Viewport->GetLevelViewportClient().Invalidate(false, false);
     }
 
     int32 GetMaximumPercentage(const TWeakPtr<SLevelViewport>& Target) const
@@ -386,125 +467,278 @@ private:
         }
     }
 
-    TSharedRef<SWidget> MakeSettingsMenu(const TWeakPtr<SLevelViewport>& Target)
+    TSharedPtr<SViewport2DZoom> FindOverlay(const TWeakPtr<SLevelViewport>& Target) const
     {
-        const FSlateFontInfo MenuFont = FAppStyle::GetFontStyle("MenuItem.Font");
-        return SNew(SBox)
-            .MinDesiredWidth(260.0f)
-            .Padding(FMargin(8.0f, 5.0f))
+        if (const FActiveViewport* Active = Overlays.Find(Target))
+        {
+            return Active->Input->GetOverlay();
+        }
+        return nullptr;
+    }
+
+    void PopulateReferenceMenu(FMenuBuilder& Menu, TWeakPtr<SLevelViewport> Target)
+    {
+        const auto GetOverlay = [this, Target] { return FindOverlay(Target); };
+        const auto IsEnabled = [GetOverlay] {
+            const auto Overlay = GetOverlay();
+            return Overlay && Overlay->IsReferenceEnabled();
+        };
+
+        Menu.AddMenuEntry(
+            MenuText(LOCTEXT("BrowseReference", "Open image file…"), LOCTEXT("BrowseReferenceZh", "打开外部图片…")),
+            FText::GetEmpty(), FSlateIcon(),
+            FUIAction(
+                FExecuteAction::CreateLambda([GetOverlay] {
+                    if (const auto Overlay = GetOverlay())
+                    {
+                        FSlateApplication::Get().DismissAllMenus();
+                        Overlay->BrowseReference();
+                    }
+                }),
+                FCanExecuteAction::CreateLambda(IsEnabled)));
+
+        Menu.AddMenuEntry(
+            MenuText(LOCTEXT("ClearReference", "Clear reference"), LOCTEXT("ClearReferenceZh", "清除参考图")),
+            FText::GetEmpty(), FSlateIcon(),
+            FUIAction(
+                FExecuteAction::CreateLambda([GetOverlay] {
+                    if (const auto Overlay = GetOverlay())
+                    {
+                        Overlay->SetReference(nullptr);
+                    }
+                }),
+                FCanExecuteAction::CreateLambda([GetOverlay] {
+                    const auto Overlay = GetOverlay();
+                    return Overlay && Overlay->IsReferenceEnabled() && Overlay->HasReference();
+                })));
+
+        Menu.AddMenuSeparator();
+        Menu.AddWidget(
+            SNew(SBox).Padding(FMargin(8.0f, 4.0f))
             [
                 SNew(SVerticalBox)
-                + SVerticalBox::Slot()
-                .AutoHeight()
+                + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 0.0f, 0.0f, 4.0f)
                 [
-                    SNew(SCheckBox)
-                        .IsChecked_Lambda([this] { return bAdjustRenderPercentage ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-                        .OnCheckStateChanged_Lambda([this](ECheckBoxState State) { SetAdjustRenderPercentage(State == ECheckBoxState::Checked); })
-                    [
-                        SNew(STextBlock).Font(MenuFont)
-                            .Text(MenuText(LOCTEXT("AdjustRenderPercentage", "Adjust render percentage"),
-                                LOCTEXT("AdjustRenderPercentageZh", "启用渲染百分比调整")))
-                    ]
+                    SNew(STextBlock)
+                    .Text(MenuText(LOCTEXT("ReferenceDropHelp", "Drop a texture or image into the viewport"),
+                        LOCTEXT("ReferenceDropHelpZh", "将content中或外部图片拖入视口。")))
                 ]
-                + SVerticalBox::Slot()
-                .AutoHeight()
-                .Padding(24.0f, 4.0f, 0.0f, 4.0f)
+                + SVerticalBox::Slot().AutoHeight()
                 [
-                    SNew(SHorizontalBox)
-                    .IsEnabled_Lambda([this] { return bAdjustRenderPercentage; })
-                    + SHorizontalBox::Slot()
-                    .FillWidth(1.0f)
-                    .VAlign(VAlign_Center)
-                    .Padding(0.0f, 0.0f, 8.0f, 0.0f)
+                    SNew(STextBlock)
+                    .Text_Lambda([GetOverlay] {
+                        const auto Overlay = GetOverlay();
+                        const int32 Opacity = Overlay ? FMath::RoundToInt(Overlay->GetReferenceOpacity() * 100.0f) : 50;
+                        return FText::Format(MenuText(LOCTEXT("ReferenceWheel", "Ctrl+Wheel: opacity ({0}%)"),
+                            LOCTEXT("ReferenceWheelZh", "Ctrl+滚轮调透明度（{0}%）")), FText::AsNumber(Opacity));
+                    })
+                ]
+            ], FText::GetEmpty(), true);
+    }
+
+    TSharedRef<SWidget> MakeSettingsMenu(const TWeakPtr<SLevelViewport>& Target)
+    {
+        const auto GetOverlay = [this, Target] { return FindOverlay(Target); };
+        const auto HasActiveOverlay = [GetOverlay] { return GetOverlay().IsValid(); };
+
+        FMenuBuilder ViewTools(false, nullptr);
+        ViewTools.AddMenuEntry(
+            MenuText(LOCTEXT("Mirror", "Mirror horizontally (Shift+H)"), LOCTEXT("MirrorZh", "左右翻转（Shift+H）")),
+            FText::GetEmpty(), FSlateIcon(),
+            FUIAction(
+                FExecuteAction::CreateLambda([GetOverlay] {
+                    if (const auto Overlay = GetOverlay())
+                    {
+                        Overlay->ToggleMirror();
+                    }
+                }),
+                FCanExecuteAction::CreateLambda(HasActiveOverlay),
+                FIsActionChecked::CreateLambda([GetOverlay] {
+                    const auto Overlay = GetOverlay();
+                    return Overlay && Overlay->IsMirrored();
+                })),
+            NAME_None, EUserInterfaceActionType::ToggleButton);
+        ViewTools.AddMenuEntry(
+            MenuText(LOCTEXT("Grayscale", "Grayscale (Shift+G)"), LOCTEXT("GrayscaleZh", "灰度视图（Shift+G）")),
+            FText::GetEmpty(), FSlateIcon(),
+            FUIAction(
+                FExecuteAction::CreateLambda([GetOverlay] {
+                    if (const auto Overlay = GetOverlay())
+                    {
+                        Overlay->SetGrayscale(!Overlay->IsGrayscale());
+                    }
+                }),
+                FCanExecuteAction::CreateLambda(HasActiveOverlay),
+                FIsActionChecked::CreateLambda([GetOverlay] {
+                    const auto Overlay = GetOverlay();
+                    return Overlay && Overlay->IsGrayscale();
+                })),
+            NAME_None, EUserInterfaceActionType::ToggleButton);
+        ViewTools.AddMenuEntry(
+            MenuText(LOCTEXT("ShowModeWidgets", "Mode Widgets"), LOCTEXT("ShowModeWidgetsZh", "模式小工具")),
+            MenuText(LOCTEXT("ShowModeWidgetsTooltip", "Remember whether to show transform widgets in this 2D View"),
+                LOCTEXT("ShowModeWidgetsTooltipZh", "记住当前 2D 视口是否显示模式小工具")),
+            FSlateIcon(),
+            FUIAction(
+                FExecuteAction::CreateLambda([Target, GetOverlay] {
+                    const TSharedPtr<SLevelViewport> Viewport = Target.Pin();
+                    const auto Overlay = GetOverlay();
+                    if (!Viewport || !Overlay)
+                    {
+                        return;
+                    }
+                    const bool bShow = !Overlay->AreModeWidgetsVisible();
+                    Overlay->SetModeWidgetsVisible(bShow);
+                    if (GConfig && !Viewport->GetConfigKey().IsNone())
+                    {
+                        GConfig->SetBool(SettingsSection, *GetModeWidgetsKey(*Viewport), bShow, GEditorPerProjectIni);
+                        GConfig->Flush(false, GEditorPerProjectIni);
+                    }
+                    if (bShow && !Viewport->GetLevelViewportClient().EngineShowFlags.ModeWidgets)
+                    {
+                        // Earlier versions could leave this viewport's native flag off.
+                        const auto Command = FShowFlagMenuCommands::Get().FindCommandForFlag(FEngineShowFlags::SF_ModeWidgets);
+                        const auto Commands = Viewport->GetCommandList();
+                        if (Command && Commands)
+                        {
+                            Commands->TryExecuteAction(Command.ToSharedRef());
+                        }
+                    }
+                    Viewport->GetLevelViewportClient().Invalidate(false, true);
+                }),
+                FCanExecuteAction::CreateLambda(HasActiveOverlay),
+                FIsActionChecked::CreateLambda([GetOverlay] {
+                    const auto Overlay = GetOverlay();
+                    return Overlay && Overlay->AreModeWidgetsVisible();
+                })),
+            NAME_None, EUserInterfaceActionType::ToggleButton);
+        ViewTools.AddMenuEntry(
+            MenuText(LOCTEXT("ShowSelection", "Selection Highlight"), LOCTEXT("ShowSelectionZh", "选择亮边")),
+            MenuText(LOCTEXT("SelectionHighlightTooltip", "Remember whether to show selection outlines in this 2D View"),
+                LOCTEXT("SelectionHighlightTooltipZh", "记住当前 2D 视口是否显示选择亮边")),
+            FSlateIcon(),
+            FUIAction(
+                FExecuteAction::CreateLambda([this, Target] { ToggleSelectionHighlight(Target); }),
+                FCanExecuteAction::CreateLambda(HasActiveOverlay),
+                FIsActionChecked::CreateLambda([this, Target] {
+                    const FActiveViewport* Active = Overlays.Find(Target);
+                    return Active && Active->Resolution->IsSelectionHighlightEnabled();
+                })),
+            NAME_None, EUserInterfaceActionType::ToggleButton);
+        ViewTools.AddSubMenu(
+            MenuText(LOCTEXT("ReferenceMenu", "Reference image (Shift+F)"), LOCTEXT("ReferenceMenuZh", "参考图（Shift+F）")),
+            MenuText(LOCTEXT("EnableReferenceShortcut", "Toggle reference image (Shift+F)"),
+                LOCTEXT("EnableReferenceShortcutZh", "切换参考图（Shift+F）")),
+            FNewMenuDelegate::CreateRaw(this, &FViewport2DZoomModule::PopulateReferenceMenu, Target),
+            FUIAction(
+                FExecuteAction::CreateLambda([GetOverlay] {
+                    if (const auto Overlay = GetOverlay())
+                    {
+                        Overlay->SetReferenceEnabled(!Overlay->IsReferenceEnabled());
+                    }
+                }),
+                FCanExecuteAction::CreateLambda(HasActiveOverlay),
+                FIsActionChecked::CreateLambda([GetOverlay] {
+                    const auto Overlay = GetOverlay();
+                    return Overlay && Overlay->IsReferenceEnabled();
+                })),
+            NAME_None, EUserInterfaceActionType::ToggleButton, false, FSlateIcon(), false);
+
+        ViewTools.AddMenuSeparator();
+        ViewTools.AddMenuEntry(
+            MenuText(LOCTEXT("AdjustRenderPercentage", "Adjust render percentage"),
+                LOCTEXT("AdjustRenderPercentageZh", "启用渲染百分比调整")),
+            FText::GetEmpty(), FSlateIcon(),
+            FUIAction(
+                FExecuteAction::CreateLambda([this] { SetAdjustRenderPercentage(!bAdjustRenderPercentage); }),
+                FCanExecuteAction(),
+                FIsActionChecked::CreateLambda([this] { return bAdjustRenderPercentage; })),
+            NAME_None, EUserInterfaceActionType::ToggleButton);
+
+        const FSlateFontInfo MenuFont = FAppStyle::GetFontStyle("MenuItem.Font");
+        ViewTools.AddWidget(
+            SNew(SVerticalBox)
+            + SVerticalBox::Slot().AutoHeight().Padding(0.0f, 2.0f)
+            [
+                SNew(SHorizontalBox)
+                .IsEnabled_Lambda([this] { return bAdjustRenderPercentage; })
+                + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
+                [
+                    SNew(STextBlock).Font(MenuFont)
+                    .Text(MenuText(LOCTEXT("MaximumRenderPercentage", "Maximum render (%)"),
+                        LOCTEXT("MaximumRenderPercentageZh", "最大渲染百分比（%）")))
+                ]
+                + SHorizontalBox::Slot().AutoWidth()
+                [
+                    SNew(SBox).WidthOverride(78.0f)
                     [
-                        SNew(STextBlock).Font(MenuFont)
-                            .Text(MenuText(LOCTEXT("MaximumRenderPercentage", "Maximum render (%)"),
-                                LOCTEXT("MaximumRenderPercentageZh", "最大渲染百分比（%）")))
-                    ]
-                    + SHorizontalBox::Slot()
-                    .AutoWidth()
-                    [
-                        SNew(SBox).WidthOverride(78.0f)
+                        SNew(SBorder).BorderImage(FAppStyle::GetBrush("Menu.WidgetBorder")).Padding(FMargin(1.0f))
                         [
-                            SNew(SBorder)
-                            .BorderImage(FAppStyle::GetBrush("Menu.WidgetBorder"))
-                            .Padding(FMargin(1.0f))
-                            [
-                                SNew(SSpinBox<int32>)
-                                .Style(&FAppStyle::Get(), "Menu.SpinBox")
-                                .Font(MenuFont)
-                                .MinValue(FViewport2DZoomResolution::MinimumPercentage)
-                                .MaxValue(FViewport2DZoomResolution::MaximumPercentage)
-                                .Value_Lambda([this, Target] { return GetMaximumPercentage(Target); })
-                                .OnValueChanged_Lambda([this, Target](int32 Value) { SetMaximumPercentage(Target, Value); })
-                            ]
+                            SNew(SSpinBox<int32>).Style(&FAppStyle::Get(), "Menu.SpinBox").Font(MenuFont)
+                            .MinValue(FViewport2DZoomResolution::MinimumPercentage)
+                            .MaxValue(FViewport2DZoomResolution::MaximumPercentage)
+                            .Value_Lambda([this, Target] { return GetMaximumPercentage(Target); })
+                            .OnValueChanged_Lambda([this, Target](int32 Value) { SetMaximumPercentage(Target, Value); })
                         ]
                     ]
                 ]
-                + SVerticalBox::Slot()
-                .AutoHeight()
-                .Padding(24.0f, 0.0f, 0.0f, 4.0f)
-                [
-                    SNew(STextBlock).Font(MenuFont)
-                        .Visibility_Lambda([this] { return bAdjustRenderPercentage ? EVisibility::Visible : EVisibility::Collapsed; })
-                        .Text_Lambda([this, Target] {
-                            return FText::Format(MenuText(LOCTEXT("CurrentRenderPercentage", "Current render percentage  {0}"),
-                                LOCTEXT("CurrentRenderPercentageZh", "当前渲染百分比  {0}")),
-                                GetCurrentPercentageText(Target));
-                        })
-                ]
-                + SVerticalBox::Slot()
-                .AutoHeight()
-                .Padding(0.0f, 4.0f)
-                [
-                    SNew(SSeparator)
-                ]
-                + SVerticalBox::Slot()
-                .AutoHeight()
-                .Padding(0.0f, 0.0f, 0.0f, 4.0f)
-                [
-                    SNew(SCheckBox)
-                        .IsChecked_Lambda([this] { return bLockPanAtOriginalFraming ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-                        .OnCheckStateChanged_Lambda([this](ECheckBoxState State) {
-                            bLockPanAtOriginalFraming = State == ECheckBoxState::Checked;
-                            if (GConfig)
-                            {
-                                GConfig->SetBool(SettingsSection, LockPanAtOriginalFramingKey, bLockPanAtOriginalFraming, GEditorPerProjectIni);
-                            }
-                            for (const auto& Entry : Overlays)
-                            {
-                                Entry.Value.Input->SetLockPanAtOriginalFraming(bLockPanAtOriginalFraming);
-                            }
-                        })
-                    [
-                        SNew(STextBlock).Font(MenuFont)
-                            .Text(MenuText(LOCTEXT("LockPanAtOriginalFraming", "Lock pan at original framing"),
-                                LOCTEXT("LockPanAtOriginalFramingZh", "原始构图时锁定平移")))
-                    ]
-                ]
-                + SVerticalBox::Slot()
-                .AutoHeight()
-                [
-                    SNew(SCheckBox)
-                        .IsChecked_Lambda([this] { return bFreezeWhileDragging ? ECheckBoxState::Checked : ECheckBoxState::Unchecked; })
-                        .OnCheckStateChanged_Lambda([this](ECheckBoxState State) {
-                            bFreezeWhileDragging = State == ECheckBoxState::Checked;
-                            if (GConfig)
-                            {
-                                GConfig->SetBool(SettingsSection, FreezeWhileDraggingKey, bFreezeWhileDragging, GEditorPerProjectIni);
-                            }
-                            for (const auto& Entry : Overlays)
-                            {
-                                Entry.Value.Input->SetFreezeWhileDragging(bFreezeWhileDragging);
-                            }
-                        })
-                    [
-                        SNew(STextBlock).Font(MenuFont)
-                            .Text(MenuText(LOCTEXT("FreezeWhileDragging", "Freeze viewport while dragging"),
-                                LOCTEXT("FreezeWhileDraggingZh", "拖动时冻结画面")))
-                    ]
-                ]
-            ];
+            ]
+            + SVerticalBox::Slot().AutoHeight()
+            [
+                SNew(STextBlock).Font(MenuFont)
+                .Visibility_Lambda([this] { return bAdjustRenderPercentage ? EVisibility::Visible : EVisibility::Collapsed; })
+                .Text_Lambda([this, Target] {
+                    return FText::Format(MenuText(LOCTEXT("CurrentRenderPercentage", "Current render percentage  {0}"),
+                        LOCTEXT("CurrentRenderPercentageZh", "当前渲染百分比  {0}")), GetCurrentPercentageText(Target));
+                })
+            ],
+            FText::GetEmpty(), false, false);
+
+        ViewTools.AddMenuSeparator();
+        ViewTools.AddMenuEntry(
+            MenuText(LOCTEXT("LockPanAtOriginalFraming", "Lock canvas pan at reset framing"),
+                LOCTEXT("LockPanAtOriginalFramingZh", "重置画布时锁定画布平移")),
+            FText::GetEmpty(), FSlateIcon(),
+            FUIAction(
+                FExecuteAction::CreateLambda([this] {
+                    bLockPanAtOriginalFraming = !bLockPanAtOriginalFraming;
+                    if (GConfig)
+                    {
+                        GConfig->SetBool(SettingsSection, LockPanAtOriginalFramingKey, bLockPanAtOriginalFraming, GEditorPerProjectIni);
+                    }
+                    for (const auto& Entry : Overlays)
+                    {
+                        Entry.Value.Input->SetLockPanAtOriginalFraming(bLockPanAtOriginalFraming);
+                    }
+                }),
+                FCanExecuteAction(),
+                FIsActionChecked::CreateLambda([this] { return bLockPanAtOriginalFraming; })),
+            NAME_None, EUserInterfaceActionType::ToggleButton);
+
+        ViewTools.AddMenuEntry(
+            MenuText(LOCTEXT("FreezeWhileDragging", "Freeze viewport while dragging"),
+                LOCTEXT("FreezeWhileDraggingZh", "拖动时冻结画面")),
+            FText::GetEmpty(), FSlateIcon(),
+            FUIAction(
+                FExecuteAction::CreateLambda([this] {
+                    bFreezeWhileDragging = !bFreezeWhileDragging;
+                    if (GConfig)
+                    {
+                        GConfig->SetBool(SettingsSection, FreezeWhileDraggingKey, bFreezeWhileDragging, GEditorPerProjectIni);
+                    }
+                    for (const auto& Entry : Overlays)
+                    {
+                        Entry.Value.Input->SetFreezeWhileDragging(bFreezeWhileDragging);
+                    }
+                }),
+                FCanExecuteAction(),
+                FIsActionChecked::CreateLambda([this] { return bFreezeWhileDragging; })),
+            NAME_None, EUserInterfaceActionType::ToggleButton);
+
+        return SNew(SBox).MinDesiredWidth(260.0f).Padding(FMargin(8.0f, 5.0f))
+        [
+            ViewTools.MakeWidget()
+        ];
     }
 
     static TSharedPtr<SViewport> GetSource(const TWeakPtr<SLevelViewport>& Target)
@@ -542,6 +776,13 @@ private:
             if (!Target.IsValid())
             {
                 SessionMaximums.Remove(Target);
+            }
+        }
+        for (auto It = SessionHiddenSelectionHighlights.CreateIterator(); It; ++It)
+        {
+            if (!It->IsValid())
+            {
+                It.RemoveCurrent();
             }
         }
         return true;
@@ -600,8 +841,15 @@ private:
                     ZoomedViewport->GetLevelViewportClient().Invalidate(false, false);
                 }
             }));
+        bool bShowModeWidgets = true;
+        if (GConfig && !Viewport->GetConfigKey().IsNone())
+        {
+            GConfig->GetBool(SettingsSection, *GetModeWidgetsKey(*Viewport), bShowModeWidgets, GEditorPerProjectIni);
+        }
+        Overlay->SetModeWidgetsVisible(bShowModeWidgets);
+
         const TSharedPtr<FViewport2DZoomInput> Input = MakeShared<FViewport2DZoomInput>(
-            Source.ToSharedRef(), Native.ToSharedRef(), Overlay);
+            Viewport.ToSharedRef(), Source.ToSharedRef(), Native.ToSharedRef(), Overlay);
         Input->SetFreezeWhileDragging(bFreezeWhileDragging);
         Input->SetLockPanAtOriginalFraming(bLockPanAtOriginalFraming);
         TSharedPtr<SWidget> CinematicInputMargins;
@@ -619,8 +867,10 @@ private:
             FSceneViewExtensions::NewExtension<FViewport2DZoomResolution>(
                 Viewport.ToSharedRef(), Overlay, GetMaximumPercentage(Target));
         Resolution->SetAdjustmentEnabled(bAdjustRenderPercentage);
+        Resolution->SetSelectionHighlightEnabled(LoadSelectionHighlight(*Viewport, Target));
         Overlays.Add(Target, FActiveViewport{Input, Resolution, CinematicHost, CinematicInputMargins});
         Source->SetViewportInterface(Input.ToSharedRef());
+        Viewport->GetLevelViewportClient().Invalidate(false, false);
         FSlateApplication::Get().SetKeyboardFocus(Source, EFocusCause::SetDirectly);
     }
 
@@ -665,6 +915,7 @@ private:
     FDelegateHandle PreBeginPIEHandle;
     TMap<TWeakPtr<SLevelViewport>, FActiveViewport> Overlays;
     TMap<TWeakPtr<SLevelViewport>, int32> SessionMaximums;
+    TSet<TWeakPtr<SLevelViewport>> SessionHiddenSelectionHighlights;
 };
 
 IMPLEMENT_MODULE(FViewport2DZoomModule, Viewport2DZoom)
