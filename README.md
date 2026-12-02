@@ -4,7 +4,7 @@ Viewport 2D Zoom 是 Unreal Engine 的关卡视口插件。它可以像 Nuke 一
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/1109215771/Viewport2DZoom/releases) 选择与编辑器版本匹配的 Win64 安装包。v2.0.13 提供 UE **5.6.1、5.7.4、5.8.4** 三个构建。
+从 [GitHub Releases](https://github.com/1109215771/Viewport2DZoom/releases) 选择与编辑器版本匹配的 Win64 安装包。v2.1 提供 UE **5.7** Win64 安装包和源码。UE 5.6.1、5.7.4、5.8.4 的旧版构建仍可在 v2.0.13 下载。
 
 1. 解压后，将 `Viewport2DZoom` 文件夹放进项目的 `Plugins` 目录，确保插件描述文件位于 `Plugins/Viewport2DZoom/Viewport2DZoom.uplugin`。
 2. 打开项目，在 **编辑 → 插件** 中启用 **Viewport 2D Zoom**，按提示重启编辑器。
@@ -22,16 +22,17 @@ Viewport 2D Zoom 是 Unreal Engine 的关卡视口插件。它可以像 Nuke 一
 | `Alt + 右键拖动` | 以按下时的光标位置为中心缩放，向右放大，向左缩小 |
 | `中键拖动` 或 `Alt + 左键拖动` | 平移画布。若 Alt 左键从变换手柄上开始拖动，由 UE 处理原生复制操作 |
 | `F` | 将画布恢复到 100% 并居中 |
-| `Shift + H` | 切换左右翻转 |
+| `Shift + F` | 切换左右翻转 |
 | `Shift + G` | 切换灰度显示 |
-| `Shift + F` | 切换参考图显示 |
+| `Shift + S` | 切换参考图显示 |
+| `Shift + D` | 切换当前视口的模式小工具 |
 | `Ctrl + 滚轮` | 调节参考图透明度。参考图关闭或未加载时无操作 |
 
 普通右键漫游时，滚轮仍交给 UE 调整漫游速度。再次点击 **2D View** 可退出。进入编辑器内运行或模拟时会退出 2D 模式。
 
 ## 参考图
 
-把内容浏览器里的纹理或外部图片拖入已开启 2D View 的视口，即可加载并自动开启参考图。也可以用 **2D View → 参考图 → 打开外部图片** 选择文件。菜单中可查看当前透明度或清除参考图。
+把内容浏览器里的纹理或外部图片拖入已开启 2D View 的视口，即可加载并自动开启参考图。也可以用 **2D View → 参考图 → 打开外部图片** 选择文件。可在参考图菜单里用滑条调节透明度，也可清除参考图。外部参考图按 sRGB 显示，包括 16 位 PNG。
 
 ## 视口设置
 

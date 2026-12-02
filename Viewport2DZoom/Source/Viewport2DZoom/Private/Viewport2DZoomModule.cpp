@@ -20,6 +20,7 @@
 #include "ViewportToolbar/UnrealEdViewportToolbarContext.h"
 #include "Widgets/SViewport.h"
 #include "Widgets/SOverlay.h"
+#include "Widgets/Input/SSlider.h"
 #include "Widgets/Input/SSpinBox.h"
 #include "Widgets/Layout/SBox.h"
 #include "Widgets/Layout/SBorder.h"
@@ -350,6 +351,36 @@ private:
         return FString::Printf(TEXT("ModeWidgetsVisible.%s"), *Viewport.GetConfigKey().ToString());
     }
 
+    void ToggleModeWidgets(const TWeakPtr<SLevelViewport>& Target)
+    {
+        const TSharedPtr<SLevelViewport> Viewport = Target.Pin();
+        const FActiveViewport* Active = Overlays.Find(Target);
+        if (!Viewport || !Active || !Active->Input->IsAttached())
+        {
+            return;
+        }
+
+        const auto Overlay = Active->Input->GetOverlay();
+        const bool bShow = !Overlay->AreModeWidgetsVisible();
+        Overlay->SetModeWidgetsVisible(bShow);
+        if (GConfig && !Viewport->GetConfigKey().IsNone())
+        {
+            GConfig->SetBool(SettingsSection, *GetModeWidgetsKey(*Viewport), bShow, GEditorPerProjectIni);
+            GConfig->Flush(false, GEditorPerProjectIni);
+        }
+        if (bShow && !Viewport->GetLevelViewportClient().EngineShowFlags.ModeWidgets)
+        {
+            // Earlier versions could leave this viewport's native flag off.
+            const auto Command = FShowFlagMenuCommands::Get().FindCommandForFlag(FEngineShowFlags::SF_ModeWidgets);
+            const auto Commands = Viewport->GetCommandList();
+            if (Command && Commands)
+            {
+                Commands->TryExecuteAction(Command.ToSharedRef());
+            }
+        }
+        Viewport->GetLevelViewportClient().Invalidate(false, true);
+    }
+
     bool LoadSelectionHighlight(const SLevelViewport& Viewport, const TWeakPtr<SLevelViewport>& Target) const
     {
         if (Viewport.GetConfigKey().IsNone() || !GConfig)
@@ -483,6 +514,17 @@ private:
             const auto Overlay = GetOverlay();
             return Overlay && Overlay->IsReferenceEnabled();
         };
+        const auto HasEnabledReference = [GetOverlay] {
+            const auto Overlay = GetOverlay();
+            return Overlay && Overlay->IsReferenceEnabled() && Overlay->HasReference();
+        };
+        const auto GetOpacity = [GetOverlay] {
+            const auto Overlay = GetOverlay();
+            return Overlay ? Overlay->GetReferenceOpacity() : 0.5f;
+        };
+        const auto GetOpacityPercent = [GetOpacity] {
+            return FText::AsNumber(FMath::RoundToInt(GetOpacity() * 100.0f));
+        };
 
         Menu.AddMenuEntry(
             MenuText(LOCTEXT("BrowseReference", "Open image file…"), LOCTEXT("BrowseReferenceZh", "打开外部图片…")),
@@ -507,10 +549,39 @@ private:
                         Overlay->SetReference(nullptr);
                     }
                 }),
-                FCanExecuteAction::CreateLambda([GetOverlay] {
-                    const auto Overlay = GetOverlay();
-                    return Overlay && Overlay->IsReferenceEnabled() && Overlay->HasReference();
-                })));
+                FCanExecuteAction::CreateLambda(HasEnabledReference)));
+
+        const FMargin MenuPadding = Menu.GetStyleSet()->GetMargin(Menu.GetStyleName(), ".Block.Padding");
+        // Match Slate's 14-unit label inset, accounting for AddWidget's 1-unit border.
+        Menu.AddWidget(
+            SNew(SBox).Padding(FMargin(MenuPadding.Left + 13.0f, 4.0f, 8.0f, 4.0f))
+            [
+                SNew(SHorizontalBox)
+                .IsEnabled_Lambda(HasEnabledReference)
+                + SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(0.0f, 0.0f, 8.0f, 0.0f)
+                [
+                    SNew(STextBlock)
+                    .Text_Lambda([GetOpacityPercent] {
+                        return FText::Format(MenuText(LOCTEXT("ReferenceOpacity", "Opacity ({0}%)"),
+                            LOCTEXT("ReferenceOpacityZh", "透明度（{0}%）")), GetOpacityPercent());
+                    })
+                ]
+                + SHorizontalBox::Slot().FillWidth(1.0f).VAlign(VAlign_Center)
+                [
+                    SNew(SBox).MinDesiredWidth(100.0f)
+                    [
+                        SNew(SSlider)
+                        .PreventThrottling(true)
+                        .Value_Lambda(GetOpacity)
+                        .OnValueChanged_Lambda([GetOverlay](float Value) {
+                            if (const auto Overlay = GetOverlay())
+                            {
+                                Overlay->SetReferenceOpacity(Value);
+                            }
+                        })
+                    ]
+                ]
+            ], FText::GetEmpty(), true);
 
         Menu.AddMenuSeparator();
         Menu.AddWidget(
@@ -526,11 +597,9 @@ private:
                 + SVerticalBox::Slot().AutoHeight()
                 [
                     SNew(STextBlock)
-                    .Text_Lambda([GetOverlay] {
-                        const auto Overlay = GetOverlay();
-                        const int32 Opacity = Overlay ? FMath::RoundToInt(Overlay->GetReferenceOpacity() * 100.0f) : 50;
+                    .Text_Lambda([GetOpacityPercent] {
                         return FText::Format(MenuText(LOCTEXT("ReferenceWheel", "Ctrl+Wheel: opacity ({0}%)"),
-                            LOCTEXT("ReferenceWheelZh", "Ctrl+滚轮调透明度（{0}%）")), FText::AsNumber(Opacity));
+                            LOCTEXT("ReferenceWheelZh", "Ctrl+滚轮调透明度（{0}%）")), GetOpacityPercent());
                     })
                 ]
             ], FText::GetEmpty(), true);
@@ -543,7 +612,7 @@ private:
 
         FMenuBuilder ViewTools(false, nullptr);
         ViewTools.AddMenuEntry(
-            MenuText(LOCTEXT("Mirror", "Mirror horizontally (Shift+H)"), LOCTEXT("MirrorZh", "左右翻转（Shift+H）")),
+            MenuText(LOCTEXT("Mirror", "Mirror horizontally (Shift+F)"), LOCTEXT("MirrorZh", "左右翻转（Shift+F）")),
             FText::GetEmpty(), FSlateIcon(),
             FUIAction(
                 FExecuteAction::CreateLambda([GetOverlay] {
@@ -575,37 +644,12 @@ private:
                 })),
             NAME_None, EUserInterfaceActionType::ToggleButton);
         ViewTools.AddMenuEntry(
-            MenuText(LOCTEXT("ShowModeWidgets", "Mode Widgets"), LOCTEXT("ShowModeWidgetsZh", "模式小工具")),
+            MenuText(LOCTEXT("ShowModeWidgets", "Mode Widgets (Shift+D)"), LOCTEXT("ShowModeWidgetsZh", "模式小工具（Shift+D）")),
             MenuText(LOCTEXT("ShowModeWidgetsTooltip", "Remember whether to show transform widgets in this 2D View"),
                 LOCTEXT("ShowModeWidgetsTooltipZh", "记住当前 2D 视口是否显示模式小工具")),
             FSlateIcon(),
             FUIAction(
-                FExecuteAction::CreateLambda([Target, GetOverlay] {
-                    const TSharedPtr<SLevelViewport> Viewport = Target.Pin();
-                    const auto Overlay = GetOverlay();
-                    if (!Viewport || !Overlay)
-                    {
-                        return;
-                    }
-                    const bool bShow = !Overlay->AreModeWidgetsVisible();
-                    Overlay->SetModeWidgetsVisible(bShow);
-                    if (GConfig && !Viewport->GetConfigKey().IsNone())
-                    {
-                        GConfig->SetBool(SettingsSection, *GetModeWidgetsKey(*Viewport), bShow, GEditorPerProjectIni);
-                        GConfig->Flush(false, GEditorPerProjectIni);
-                    }
-                    if (bShow && !Viewport->GetLevelViewportClient().EngineShowFlags.ModeWidgets)
-                    {
-                        // Earlier versions could leave this viewport's native flag off.
-                        const auto Command = FShowFlagMenuCommands::Get().FindCommandForFlag(FEngineShowFlags::SF_ModeWidgets);
-                        const auto Commands = Viewport->GetCommandList();
-                        if (Command && Commands)
-                        {
-                            Commands->TryExecuteAction(Command.ToSharedRef());
-                        }
-                    }
-                    Viewport->GetLevelViewportClient().Invalidate(false, true);
-                }),
+                FExecuteAction::CreateLambda([this, Target] { ToggleModeWidgets(Target); }),
                 FCanExecuteAction::CreateLambda(HasActiveOverlay),
                 FIsActionChecked::CreateLambda([GetOverlay] {
                     const auto Overlay = GetOverlay();
@@ -626,9 +670,9 @@ private:
                 })),
             NAME_None, EUserInterfaceActionType::ToggleButton);
         ViewTools.AddSubMenu(
-            MenuText(LOCTEXT("ReferenceMenu", "Reference image (Shift+F)"), LOCTEXT("ReferenceMenuZh", "参考图（Shift+F）")),
-            MenuText(LOCTEXT("EnableReferenceShortcut", "Toggle reference image (Shift+F)"),
-                LOCTEXT("EnableReferenceShortcutZh", "切换参考图（Shift+F）")),
+            MenuText(LOCTEXT("ReferenceMenu", "Reference image (Shift+S)"), LOCTEXT("ReferenceMenuZh", "参考图（Shift+S）")),
+            MenuText(LOCTEXT("EnableReferenceShortcut", "Toggle reference image (Shift+S)"),
+                LOCTEXT("EnableReferenceShortcutZh", "切换参考图（Shift+S）")),
             FNewMenuDelegate::CreateRaw(this, &FViewport2DZoomModule::PopulateReferenceMenu, Target),
             FUIAction(
                 FExecuteAction::CreateLambda([GetOverlay] {
@@ -849,7 +893,8 @@ private:
         Overlay->SetModeWidgetsVisible(bShowModeWidgets);
 
         const TSharedPtr<FViewport2DZoomInput> Input = MakeShared<FViewport2DZoomInput>(
-            Viewport.ToSharedRef(), Source.ToSharedRef(), Native.ToSharedRef(), Overlay);
+            Viewport.ToSharedRef(), Source.ToSharedRef(), Native.ToSharedRef(), Overlay,
+            FSimpleDelegate::CreateLambda([this, Target] { ToggleModeWidgets(Target); }));
         Input->SetFreezeWhileDragging(bFreezeWhileDragging);
         Input->SetLockPanAtOriginalFraming(bLockPanAtOriginalFraming);
         TSharedPtr<SWidget> CinematicInputMargins;

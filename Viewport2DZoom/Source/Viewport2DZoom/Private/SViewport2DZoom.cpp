@@ -1,6 +1,7 @@
 #include "SViewport2DZoom.h"
 
 #include "Brushes/SlateColorBrush.h"
+#include "ColorManagement/ColorManagementDefines.h"
 #include "DesktopPlatformModule.h"
 #include "DragAndDrop/AssetDragDropOp.h"
 #include "Engine/Texture2D.h"
@@ -269,6 +270,15 @@ void SViewport2DZoom::LoadReferenceFile(const FString& Path)
     FImage Image;
     if (FImageUtils::LoadImage(*Path, Image))
     {
+        // ImageWrapper treats 16-bit PNG samples as linear. External reference PNGs use sRGB.
+        if ((Image.Format == ERawImageFormat::RGBA16 || Image.Format == ERawImageFormat::G16)
+            && FPaths::GetExtension(Path).Equals(TEXT("png"), ESearchCase::IgnoreCase))
+        {
+            FImage LinearImage;
+            Image.Linearize(static_cast<uint8>(UE::Color::EEncoding::sRGB), LinearImage);
+            Image = MoveTemp(LinearImage);
+        }
+
         if (UTexture2D* Texture = FImageUtils::CreateTexture2DFromImage(Image))
         {
             ReferenceTexture.Reset(Texture);
@@ -303,13 +313,19 @@ void SViewport2DZoom::UpdateReferenceBrush()
         ? GrayscaleReferenceTexture.Get() : ReferenceTexture.Get());
 }
 
+void SViewport2DZoom::SetReferenceOpacity(float Opacity)
+{
+    ReferenceOpacity = FMath::Clamp(Opacity, 0.0f, 1.0f);
+    Invalidate(EInvalidateWidgetReason::Paint);
+}
+
 bool SViewport2DZoom::AdjustReferenceOpacity(float WheelDelta)
 {
     if (!bReferenceEnabled || !HasReference())
     {
         return false;
     }
-    ReferenceOpacity = FMath::Clamp(ReferenceOpacity + WheelDelta * 0.05f, 0.0f, 1.0f);
+    SetReferenceOpacity(ReferenceOpacity + WheelDelta * 0.05f);
     return true;
 }
 

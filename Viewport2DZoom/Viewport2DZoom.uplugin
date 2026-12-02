@@ -1,7 +1,7 @@
 {
   "FileVersion": 3,
-  "Version": 21,
-  "VersionName": "2.0.13",
+  "Version": 22,
+  "VersionName": "2.1",
   "FriendlyName": "Viewport 2D Zoom",
   "Description": "Inspect the rendered Level Editor viewport with cursor-centered image zoom and pan.",
   "Category": "Editor",

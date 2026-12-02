@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Delegates/Delegate.h"
 #include "Input/Events.h"
 #include "Input/Reply.h"
 #include "Layout/Geometry.h"
@@ -17,7 +18,7 @@ class FViewport2DZoomInput final : public ISlateViewport
 public:
     FViewport2DZoomInput(const TSharedRef<SLevelViewport>& InLevelViewport,
         const TSharedRef<SViewport>& InWidget, const TSharedRef<ISlateViewport>& InNative,
-        const TSharedRef<SViewport2DZoom>& InOverlay);
+        const TSharedRef<SViewport2DZoom>& InOverlay, FSimpleDelegate InToggleModeWidgets);
 
     void Restore();
     bool IsAttached() const;
@@ -245,6 +246,7 @@ private:
     // SEditorViewport requires sole ownership of its scene viewport at destruction.
     TWeakPtr<ISlateViewport> Native;
     TSharedRef<SViewport2DZoom> Overlay;
+    FSimpleDelegate ToggleModeWidgets;
     FKey DragButton;
     FVector2D DragAnchor = FVector2D::ZeroVector;
     TSet<FKey> ViewShortcutKeys;

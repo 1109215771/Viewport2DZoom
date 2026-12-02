@@ -34,6 +34,7 @@ public:
     bool IsReferenceEnabled() const { return bReferenceEnabled; }
     bool HasReference() const { return ReferenceTexture.IsValid(); }
     float GetReferenceOpacity() const { return ReferenceOpacity; }
+    void SetReferenceOpacity(float Opacity);
     bool AdjustReferenceOpacity(float WheelDelta);
     void BrowseReference();
     void SetReference(UTexture2D* Texture);

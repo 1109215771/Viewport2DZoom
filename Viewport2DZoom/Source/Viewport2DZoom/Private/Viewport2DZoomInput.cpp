@@ -17,11 +17,12 @@
 
 FViewport2DZoomInput::FViewport2DZoomInput(const TSharedRef<SLevelViewport>& InLevelViewport,
     const TSharedRef<SViewport>& InWidget, const TSharedRef<ISlateViewport>& InNative,
-    const TSharedRef<SViewport2DZoom>& InOverlay)
+    const TSharedRef<SViewport2DZoom>& InOverlay, FSimpleDelegate InToggleModeWidgets)
     : LevelViewport(InLevelViewport)
     , Widget(InWidget)
     , Native(InNative)
     , Overlay(InOverlay)
+    , ToggleModeWidgets(MoveTemp(InToggleModeWidgets))
 {
 }
 
@@ -371,12 +372,17 @@ FReply FViewport2DZoomInput::OnKeyDown(const FGeometry& Geometry, const FKeyEven
     }
 
     if (!Event.IsRepeat() && Event.IsShiftDown() && !Event.IsAltDown() && !Event.IsControlDown()
-        && !Event.IsCommandDown() && (Key == EKeys::H || Key == EKeys::G || (Key == EKeys::F && !bResetKeyDown)))
+        && !Event.IsCommandDown()
+        && (Key == EKeys::S || Key == EKeys::D || Key == EKeys::G || (Key == EKeys::F && !bResetKeyDown)))
     {
         ViewShortcutKeys.Add(Key);
-        if (Key == EKeys::H)
+        if (Key == EKeys::F)
         {
             Overlay->ToggleMirror();
+        }
+        else if (Key == EKeys::D)
+        {
+            ToggleModeWidgets.ExecuteIfBound();
         }
         else if (Key == EKeys::G)
         {
