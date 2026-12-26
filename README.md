@@ -4,7 +4,7 @@ Viewport 2D Zoom 是 Unreal Engine 的关卡视口插件。它可以像 Nuke 一
 
 ## 安装
 
-从 [GitHub Releases](https://github.com/1109215771/Viewport2DZoom/releases) 选择与编辑器版本匹配的 Win64 安装包。v2.1 提供 UE **5.7** Win64 安装包和源码。UE 5.6.1、5.7.4、5.8.4 的旧版构建仍可在 v2.0.13 下载。
+从 [GitHub Releases](https://github.com/1109215771/Viewport2DZoom/releases) 选择与编辑器版本匹配的 Win64 安装包。v2.1 提供 UE **5.7** 和 **5.9.0** Win64 安装包及相同版本的源码。UE 5.9.0 安装包已完成构建并验证压缩包完整性，尚未独立验证编辑器运行效果。UE 5.6.1、5.7.4、5.8.4 的旧版构建仍可在 v2.0.13 下载。
 
 1. 解压后，将 `Viewport2DZoom` 文件夹放进项目的 `Plugins` 目录，确保插件描述文件位于 `Plugins/Viewport2DZoom/Viewport2DZoom.uplugin`。
 2. 打开项目，在 **编辑 → 插件** 中启用 **Viewport 2D Zoom**，按提示重启编辑器。
